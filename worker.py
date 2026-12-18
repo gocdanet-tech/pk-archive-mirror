@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""
+PK Archive.org Auto Mirror Worker — GitHub Actions 24/7 Edition
+- Zero hardcoded secrets (all credentials loaded from environment / GitHub Secrets)
+- Pipelined Downloader (yt-dlp -N 8 + Deno EJS) + Parallel Archive.org Uploaders (multi-key rotation)
+- Graceful soft timeout (finishes active uploads cleanly before GitHub's 6h runner limit)
+- Auto-syncs completed archive_url straight to GocDa.net (which propagates to all satellites)
+"""
+import concurrent.futures
+import glob
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import requests
+
+GOCDA_FEED_URL = os.environ.get("GOCDA_FEED_URL", "https://gocda.net/wp-json/pk-hh3d/v1/feed").strip()
+GOCDA_SYNC_URL = os.environ.get("GOCDA_SYNC_URL", "https://gocda.net/wp-json/pk-hh3d/v1/archive-sync").strip()
+SYNC_TOKEN = os.environ.get("SYNC_TOKEN", "").strip()
+ARCHIVE_KEYS_RAW = os.environ.get("ARCHIVE_KEYS", "").strip()
+COOKIE_FILE = os.environ.get("COOKIE_FILE", "/tmp/cookies.txt").strip()
+
+QUALITY = os.environ.get("QUALITY", "720p").strip().lower()
+SOURCE_MODE = os.environ.get("SOURCE_MODE", "all").strip().lower()
+MAX_EPISODES = int(os.environ.get("MAX_EPISODES", "50"))
+ORDER_MODE = os.environ.get("ORDER_MODE", "reverse_newest").strip().lower()
+WORKER_ID = int(os.environ.get("WORKER_ID", "0"))
+TOTAL_WORKERS = max(1, int(os.environ.get("TOTAL_WORKERS", "1")))
+UPLOAD_WORKERS = max(1, int(os.environ.get("UPLOAD_WORKERS", "2")))
+CONCURRENT_FRAGMENTS = max(1, int(os.environ.get("CONCURRENT_FRAGMENTS", "8")))
+MAX_FILESIZE = os.environ.get("MAX_FILESIZE", "8G").strip()
+MAX_RUNTIME_SEC = int(os.environ.get("MAX_RUNTIME_MIN", "300")) * 60
+
+TMP_DIR = "/tmp/pk-gh-mirror"
+START_TIME = time.time()
+PRINT_LOCK = threading.Lock()
+RR_LOCK = threading.Lock()
+RR_IDX = [WORKER_ID]
+STATS = {"ok": 0, "fail": 0}
+
+
+def log(msg: str) -> None:
+    with PRINT_LOCK:
+        print(f"[{time.strftime('%H:%M:%S')}] [S{WORKER_ID}] {msg}", flush=True)
+
+
+def parse_archive_keys(raw: str):
+    keys = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if ":" in line and not line.startswith("#"):
+            acc, sec = line.split(":", 1)
+            if acc.strip() and sec.strip():
+                keys.append({"access": acc.strip(), "secret": sec.strip()})
+    return keys
+
+
+def free_gb(path="/") -> float:
+    return shutil.disk_usage(path).free / (1024 ** 3)
+
+
+def ep_source_url(ep: dict):
+    fb = str(ep.get("fb_url") or "").strip()
+    if fb:
+        m = re.search(r"(\d{8,})", fb)
+        ek = ("fb_" + m.group(1)) if m else hashlib.md5(fb.encode()).hexdigest()[:10]
+        return "facebook", fb, ek
+    vid = str(ep.get("video_id") or "").strip()
+    if vid:
+        return "youtube", f"https://www.youtube.com/watch?v={vid}", re.sub(r"[^A-Za-z0-9_-]", "", vid)
+    return "", "", ""
+
+
+def parse_dur(dur_str) -> int:
+    s = str(dur_str or "").strip()
+    if not s:
+        return 1800
+    parts = [p for p in s.split(":") if p.isdigit()]
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + int(parts[1])
+    return 1800
+
+
+def choose_format(qpref: str):
+    if qpref == "best":
+        return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best", "Best"
+    if qpref == "1080p":
+        return "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080][ext=mp4]/best[height<=1080]/best", "1080p"
+    return "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720][ext=mp4]/best[height<=720]/best", "720p"
+
+
+def fetch_all_movies():
+    all_items = []
+    page = 1
+    total_pages = 1
+    while page <= total_pages:
+        r = requests.get(
+            GOCDA_FEED_URL,
+            params={"token": SYNC_TOKEN, "per_page": 300, "page": page, "_t": int(time.time())},
+            headers={"User-Agent": "PK-GitHub-Actions-Mirror/1.0"},
+            timeout=30,
+        )
+        r.raise_for_status()
+        d = r.json()
+        if not d.get("ok"):
+            raise RuntimeError(f"Master feed returned error: {d}")
+        total_pages = max(1, int(d.get("total_pages", 1)))
+        all_items.extend(d.get("items") or [])
+        page += 1
+    return all_items
+
+
+def download_video(src_type: str, url: str, out_mp4: str):
+    fmt, qlabel = choose_format(QUALITY)
+    has_cookies = bool(COOKIE_FILE and os.path.isfile(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 50)
+    stem = out_mp4[:-4] if out_mp4.endswith(".mp4") else out_mp4
+    for p in glob.glob(stem + "*"):
+        try:
+            os.remove(p)
+        except Exception:
+            pass
+
+    cmd = [
+        "yt-dlp",
+        "--no-warnings",
+        "--no-playlist",
+        "--max-filesize", MAX_FILESIZE,
+        "--match-filter", "!is_live",
+        "-f", fmt,
+        "--merge-output-format", "mp4",
+        "--concurrent-fragments", str(CONCURRENT_FRAGMENTS),
+        "--http-chunk-size", "10M",
+        "--retries", "3",
+        "--fragment-retries", "3",
+        "-o", out_mp4,
+        url,
+    ]
+    if src_type == "youtube":
+        if has_cookies:
+            cmd[1:1] = ["--cookies", COOKIE_FILE, "--remote-components", "ejs:github"]
+        else:
+            cmd[1:1] = ["--extractor-args", "youtube:player_client=android_vr,tv_embedded"]
+    elif has_cookies:
+        cmd[1:1] = ["--cookies", COOKIE_FILE]
+
+    t0 = time.time()
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2400)
+    if proc.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) >= 50000:
+        mb = os.path.getsize(out_mp4) / (1024 * 1024)
+        dt = max(1.0, time.time() - t0)
+        log(f"Downloaded {mb:.1f} MB in {dt:.0f}s ({mb/dt:.1f} MB/s) | {url}")
+        return qlabel
+    err = (proc.stderr.decode("utf-8", "replace") or proc.stdout.decode("utf-8", "replace"))[-260:].strip()
+    raise RuntimeError(f"yt-dlp rc={proc.returncode}: {err}")
+
+
+def remux_faststart(in_mp4: str, out_mp4: str) -> str:
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", in_mp4, "-c", "copy", "-movflags", "+faststart", out_mp4]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    if proc.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 50000:
+        return out_mp4
+    return in_mp4
+
+
+def upload_to_archive(mp4_path: str, bucket: str, filename: str, title: str, access_key: str, secret_key: str) -> str:
+    url = f"https://s3.us.archive.org/{bucket}/{filename}"
+    fsize = os.path.getsize(mp4_path)
+    safe_title = re.sub(r"[^\x20-\x7E]", "", title).strip() or bucket
+    headers = {
+        "Authorization": f"LOW {access_key}:{secret_key}",
+        "Content-Type": "video/mp4",
+        "Content-Length": str(fsize),
+        "x-archive-auto-make-bucket": "1",
+        "x-archive-meta-mediatype": "movies",
+        "x-archive-meta-title": safe_title[:120],
+        "x-archive-meta-collection": "opensource_movies",
+        "x-archive-queue-derive": "0",
+        "x-amz-auto-make-bucket": "1",
+    }
+    t0 = time.time()
+    mb = fsize / (1024 * 1024)
+    with open(mp4_path, "rb") as fp:
+        resp = requests.put(url, data=fp, headers=headers, timeout=2400)
+    if resp.status_code not in (200, 201, 204):
+        raise RuntimeError(f"Archive HTTP {resp.status_code}: {resp.text[:200]}")
+    dt = max(1.0, time.time() - t0)
+    log(f"Uploaded {mb:.1f} MB in {dt:.0f}s ({mb/dt:.1f} MB/s) -> {bucket}/{filename}")
+    return f"https://archive.org/download/{bucket}/{filename}"
+
+
+def sync_to_gocda(slug: str, ep: dict, archive_url: str) -> bool:
+    payload = {
+        "token": SYNC_TOKEN,
+        "movie_slug": slug,
+        "video_id": str(ep.get("video_id") or ""),
+        "fb_url": str(ep.get("fb_url") or ""),
+        "ep_slug": str(ep.get("slug") or ""),
+        "ep_name": str(ep.get("name") or ""),
+        "archive_url": archive_url,
+    }
+    r = requests.post(GOCDA_SYNC_URL, json=payload, timeout=30)
+    log(f"Sync GocDa.net -> HTTP {r.status_code} {r.text[:140]}")
+    return r.status_code == 200
+
+
+def main():
+    if not SYNC_TOKEN:
+        log("ERROR: Missing SYNC_TOKEN secret!")
+        sys.exit(1)
+    archive_keys = parse_archive_keys(ARCHIVE_KEYS_RAW)
+    if not archive_keys:
+        log("ERROR: Missing ARCHIVE_KEYS secret (format: ACCESS_KEY:SECRET_KEY per line)!")
+        sys.exit(1)
+
+    os.makedirs(TMP_DIR, exist_ok=True)
+    log(f"Starting GitHub Actions Turbo Mirror | keys={len(archive_keys)} | quality={QUALITY} | source={SOURCE_MODE} | shard={WORKER_ID+1}/{TOTAL_WORKERS} | free={free_gb('/'):.1f}GB")
+
+    movies = fetch_all_movies()
+    candidates = []
+    for m in movies:
+        slug = str(m.get("slug") or "")
+        mname = str(m.get("name") or slug)
+        ts_val = int(m.get("updated_at") or m.get("created_at") or 0)
+        for ei, ep in enumerate(m.get("episodes") or []):
+            if str(ep.get("archive_url") or "").startswith("http"):
+                continue
+            src_type, src_url, ep_key = ep_source_url(ep)
+            if not src_url:
+                continue
+            if SOURCE_MODE != "all" and src_type != SOURCE_MODE:
+                continue
+            candidates.append((parse_dur(ep.get("duration")), ts_val, slug, mname, ei, ep, src_type, src_url, ep_key))
+
+    if ORDER_MODE == "shortest_first":
+        candidates.sort(key=lambda x: (x[0], -x[1]))
+    elif ORDER_MODE == "newest_first":
+        candidates.sort(key=lambda x: -x[1])
+    else:
+        candidates.sort(key=lambda x: x[1])
+
+    if TOTAL_WORKERS > 1:
+        candidates = [c for idx, c in enumerate(candidates) if idx % TOTAL_WORKERS == WORKER_ID]
+
+    log(f"Queue ready: {len(candidates)} pending episodes for shard {WORKER_ID+1}/{TOTAL_WORKERS} (limit={MAX_EPISODES})")
+
+    def upload_worker(task):
+        slug, mname, ei, ep, src_type, ep_key, final_mp4 = task
+        try:
+            filename = f"ep{ei+1}_{ep_key}.mp4"
+            with RR_LOCK:
+                rr_start = RR_IDX[0] % len(archive_keys)
+                RR_IDX[0] = (RR_IDX[0] + 1) % len(archive_keys)
+
+            archive_url = ""
+            last_err = None
+            for offset in range(len(archive_keys)):
+                ki = (rr_start + offset) % len(archive_keys)
+                kp = archive_keys[ki]
+                ktag = hashlib.md5(kp["access"].encode()).hexdigest()[:4]
+                bucket = f"pk-hh3d-{ktag}-" + hashlib.md5(slug.encode()).hexdigest()[:10]
+                try:
+                    archive_url = upload_to_archive(final_mp4, bucket, filename, mname, kp["access"], kp["secret"])
+                    break
+                except Exception as ex:
+                    last_err = ex
+                    log(f"Key #{ki+1} failed: {ex} -> trying next key...")
+            if not archive_url:
+                raise RuntimeError(f"All keys failed: {last_err}")
+
+            sync_to_gocda(slug, ep, archive_url)
+            with PRINT_LOCK:
+                STATS["ok"] += 1
+            log(f"SUCCESS [{STATS['ok']}/{MAX_EPISODES}] {slug} ep#{ei+1} -> {archive_url}")
+        except Exception as ex:
+            with PRINT_LOCK:
+                STATS["fail"] += 1
+            log(f"UPLOAD FAIL {slug} ep#{ei+1}: {ex}")
+        finally:
+            for p in glob.glob(os.path.join(TMP_DIR, f"*{ep_key}*")):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(UPLOAD_WORKERS, len(archive_keys)))
+    pending = []
+    dispatched = 0
+    consecutive_fails = 0
+
+    try:
+        for _, _, slug, mname, ei, ep, src_type, src_url, ep_key in candidates:
+            if dispatched >= MAX_EPISODES:
+                break
+            if (time.time() - START_TIME) >= MAX_RUNTIME_SEC:
+                log("Soft runtime limit reached — finishing active uploads gracefully...")
+                break
+            if consecutive_fails >= 15:
+                log("Too many consecutive download failures (check YT_COOKIES secret) — stopping early.")
+                break
+
+            while len(pending) >= UPLOAD_WORKERS + 1 or free_gb("/") < 4.0:
+                if not pending:
+                    break
+                _, pending_set = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                pending = list(pending_set)
+
+            raw_mp4 = os.path.join(TMP_DIR, f"raw_{ep_key}.mp4")
+            fast_mp4 = os.path.join(TMP_DIR, f"fast_{ep_key}.mp4")
+            try:
+                log(f"Processing [{dispatched+1}/{MAX_EPISODES}] {src_type.upper()} | {slug} ep#{ei+1}")
+                download_video(src_type, src_url, raw_mp4)
+                final_mp4 = remux_faststart(raw_mp4, fast_mp4)
+                if final_mp4 == fast_mp4 and os.path.exists(raw_mp4):
+                    try:
+                        os.remove(raw_mp4)
+                    except Exception:
+                        pass
+                pending.append(pool.submit(upload_worker, (slug, mname, ei, ep, src_type, ep_key, final_mp4)))
+                dispatched += 1
+                consecutive_fails = 0
+            except Exception as ex:
+                consecutive_fails += 1
+                with PRINT_LOCK:
+                    STATS["fail"] += 1
+                log(f"SKIP {slug} ep#{ei+1}: {ex}")
+                for p in glob.glob(os.path.join(TMP_DIR, f"*{ep_key}*")):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+
+        if pending:
+            log(f"Waiting for {len(pending)} remaining upload(s)...")
+            concurrent.futures.wait(pending)
+    finally:
+        pool.shutdown(wait=True)
+
+    log(f"FINISHED: mirrored={STATS['ok']}, failed={STATS['fail']}, elapsed={(time.time()-START_TIME)/60:.1f}m")
+
+
+if __name__ == "__main__":
+    main()
