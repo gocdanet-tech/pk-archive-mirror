@@ -199,29 +199,31 @@ def upload_to_archive(mp4_path: str, bucket: str, filename: str, title: str, acc
 
 
 def remote_upload_srv3(archive_url: str, title: str = ""):
-    """Fire 1-second Remote URL Upload from Archive.org -> Filemoon or StreamWish (Server 3)."""
+    """Fire 1-second Remote URL Upload from Archive.org -> Filemoon (api.byse.sx) or StreamWish (Server 3)."""
     if not archive_url.startswith("http"):
         return "", ""
     providers = []
     if FILEMOON_API_KEY:
-        providers.append(("Filemoon", "https://filemoonapi.com/api/upload/url", FILEMOON_API_KEY, FILEMOON_EMBED_HOST))
+        providers.append(("Filemoon", "https://api.byse.sx/remote/add", FILEMOON_API_KEY, FILEMOON_EMBED_HOST))
     if STREAMWISH_API_KEY:
         providers.append(("StreamWish", "https://api.streamwish.com/api/upload/url", STREAMWISH_API_KEY, STREAMWISH_EMBED_HOST))
     for pname, endpoint, api_key, embed_host in providers:
         try:
-            r = requests.get(endpoint, params={"key": api_key, "url": archive_url}, timeout=25)
+            r = requests.get(endpoint, params={"key": api_key, "url": archive_url}, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
             d = r.json()
             res = d.get("result") if isinstance(d, dict) else None
             filecode = ""
             if isinstance(res, dict):
-                filecode = str(res.get("filecode") or res.get("file_code") or "").strip()
+                filecode = str(res.get("filecode") or res.get("file_code") or res.get("id") or "").strip()
+            elif isinstance(res, str) and len(res.strip()) >= 6:
+                filecode = res.strip()
             if filecode:
                 embed_url = embed_host + filecode
                 log(f"🚀 Remote Upload [{pname}] OK -> {embed_url}")
                 return embed_url, f"Server 3 ({pname})"
             log(f"⚠️ Remote Upload [{pname}] no filecode: {str(d)[:140]}")
         except Exception as ex:
-            log(f"⚠️ Remote Upload [{pname}] ERR: {ex}")
+            log(f"⚠️ Remote Upload [{pname}] ERR: {str(ex).replace(api_key, '***')[:180]}")
     return "", ""
 
 
