@@ -22,6 +22,10 @@ GOCDA_FEED_URL = os.environ.get("GOCDA_FEED_URL", "https://gocda.net/wp-json/pk-
 GOCDA_SYNC_URL = os.environ.get("GOCDA_SYNC_URL", "https://gocda.net/wp-json/pk-hh3d/v1/archive-sync").strip()
 SYNC_TOKEN = os.environ.get("SYNC_TOKEN", "").strip()
 ARCHIVE_KEYS_RAW = os.environ.get("ARCHIVE_KEYS", "").strip()
+FILEMOON_API_KEY = os.environ.get("FILEMOON_API_KEY", "").strip()
+FILEMOON_EMBED_HOST = os.environ.get("FILEMOON_EMBED_HOST", "https://filemoon.sx/e/").strip().rstrip("/") + "/"
+STREAMWISH_API_KEY = os.environ.get("STREAMWISH_API_KEY", "").strip()
+STREAMWISH_EMBED_HOST = os.environ.get("STREAMWISH_EMBED_HOST", "https://streamwish.to/e/").strip().rstrip("/") + "/"
 COOKIE_FILE = os.environ.get("COOKIE_FILE", "/tmp/cookies.txt").strip()
 
 QUALITY = os.environ.get("QUALITY", "720p").strip().lower()
@@ -194,7 +198,34 @@ def upload_to_archive(mp4_path: str, bucket: str, filename: str, title: str, acc
     return f"https://archive.org/download/{bucket}/{filename}"
 
 
-def sync_to_gocda(slug: str, ep: dict, archive_url: str) -> bool:
+def remote_upload_srv3(archive_url: str, title: str = ""):
+    """Fire 1-second Remote URL Upload from Archive.org -> Filemoon or StreamWish (Server 3)."""
+    if not archive_url.startswith("http"):
+        return "", ""
+    providers = []
+    if FILEMOON_API_KEY:
+        providers.append(("Filemoon", "https://filemoonapi.com/api/upload/url", FILEMOON_API_KEY, FILEMOON_EMBED_HOST))
+    if STREAMWISH_API_KEY:
+        providers.append(("StreamWish", "https://api.streamwish.com/api/upload/url", STREAMWISH_API_KEY, STREAMWISH_EMBED_HOST))
+    for pname, endpoint, api_key, embed_host in providers:
+        try:
+            r = requests.get(endpoint, params={"key": api_key, "url": archive_url}, timeout=25)
+            d = r.json()
+            res = d.get("result") if isinstance(d, dict) else None
+            filecode = ""
+            if isinstance(res, dict):
+                filecode = str(res.get("filecode") or res.get("file_code") or "").strip()
+            if filecode:
+                embed_url = embed_host + filecode
+                log(f"🚀 Remote Upload [{pname}] OK -> {embed_url}")
+                return embed_url, f"Server 3 ({pname})"
+            log(f"⚠️ Remote Upload [{pname}] no filecode: {str(d)[:140]}")
+        except Exception as ex:
+            log(f"⚠️ Remote Upload [{pname}] ERR: {ex}")
+    return "", ""
+
+
+def sync_to_gocda(slug: str, ep: dict, archive_url: str = "", srv3_url: str = "", srv3_name: str = "") -> bool:
     payload = {
         "token": SYNC_TOKEN,
         "movie_slug": slug,
@@ -202,8 +233,12 @@ def sync_to_gocda(slug: str, ep: dict, archive_url: str) -> bool:
         "fb_url": str(ep.get("fb_url") or ""),
         "ep_slug": str(ep.get("slug") or ""),
         "ep_name": str(ep.get("name") or ""),
-        "archive_url": archive_url,
     }
+    if archive_url:
+        payload["archive_url"] = archive_url
+    if srv3_url:
+        payload["srv3_url"] = srv3_url
+        payload["srv3_name"] = srv3_name or "Server 3 (Siêu Nhanh)"
     r = requests.post(GOCDA_SYNC_URL, json=payload, timeout=30)
     log(f"Sync GocDa.net -> HTTP {r.status_code} {r.text[:140]}")
     return r.status_code == 200
@@ -223,6 +258,29 @@ def main():
     log(f"Starting GitHub Actions Turbo Mirror | keys={len(archive_keys)} | cookies={has_cookies} | quality={QUALITY} | source={SOURCE_MODE} | order={ORDER_MODE} | shard={WORKER_ID+1}/{TOTAL_WORKERS} | free={free_gb('/'):.1f}GB")
 
     movies = fetch_all_movies()
+
+    # Step 0: Instant Remote Upload backfill for existing Archive.org episodes missing Server 3 (Shard #0 only)
+    if (FILEMOON_API_KEY or STREAMWISH_API_KEY) and WORKER_ID == 0:
+        bf_count = 0
+        for m in movies:
+            slug = str(m.get("slug") or "")
+            mname = str(m.get("name") or slug)
+            for ei, ep in enumerate(m.get("episodes") or []):
+                au = str(ep.get("archive_url") or "").strip()
+                s3 = str(ep.get("srv3_url") or "").strip()
+                if au.startswith("http") and not s3.startswith("http"):
+                    srv3_url, srv3_name = remote_upload_srv3(au, mname)
+                    if srv3_url:
+                        sync_to_gocda(slug, ep, archive_url=au, srv3_url=srv3_url, srv3_name=srv3_name)
+                        bf_count += 1
+                        time.sleep(0.4)
+                        if bf_count >= 100:
+                            break
+            if bf_count >= 100:
+                break
+        if bf_count > 0:
+            log(f"🚀 Backfilled {bf_count} existing Archive.org episode(s) -> Server 3!")
+
     candidates = []
     for m in movies:
         slug = str(m.get("slug") or "")
@@ -277,7 +335,8 @@ def main():
             if not archive_url:
                 raise RuntimeError(f"All keys failed: {last_err}")
 
-            sync_to_gocda(slug, ep, archive_url)
+            srv3_url, srv3_name = remote_upload_srv3(archive_url, mname)
+            sync_to_gocda(slug, ep, archive_url=archive_url, srv3_url=srv3_url, srv3_name=srv3_name)
             with PRINT_LOCK:
                 STATS["ok"] += 1
             log(f"SUCCESS [{STATS['ok']}/{MAX_EPISODES}] {slug} ep#{ei+1} -> {archive_url}")
