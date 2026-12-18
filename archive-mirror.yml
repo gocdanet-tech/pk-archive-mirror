@@ -1,0 +1,111 @@
+name: "🚀 PK Archive.org Auto Mirror (24/7)"
+
+on:
+  schedule:
+    # Tự động chạy mỗi 6 tiếng (4 đợt/ngày, 24/7 — hoàn toàn không cần mở máy)
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      quality:
+        description: "Chất lượng tải video"
+        required: true
+        default: "720p"
+        type: choice
+        options:
+          - "720p"
+          - "1080p"
+          - "best"
+      source_mode:
+        description: "Nguồn video ưu tiên"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - "all"
+          - "youtube"
+          - "facebook"
+      max_episodes:
+        description: "Số tập tối đa mỗi luồng (mỗi đợt)"
+        required: true
+        default: "50"
+        type: string
+      order_mode:
+        description: "Thứ tự xử lý (reverse_newest để không đụng VPS phụ)"
+        required: true
+        default: "reverse_newest"
+        type: choice
+        options:
+          - "reverse_newest"
+          - "shortest_first"
+          - "newest_first"
+
+concurrency:
+  group: pk-archive-mirror-auto
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: "Turbo Shard #${{ matrix.shard }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        # Chạy song song 2 máy chủ GitHub cùng lúc (mỗi máy 4 vCPU, 16GB RAM, mạng 2-5 Gbps)
+        shard: [0, 1]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install yt-dlp, Deno (JS runtime), and ffmpeg
+        run: |
+          pip install -q -U yt-dlp requests
+          if ! command -v deno >/dev/null 2>&1; then
+            curl -fsSL https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip -o /tmp/deno.zip
+            sudo unzip -qo /tmp/deno.zip -d /usr/local/bin
+            sudo chmod 755 /usr/local/bin/deno
+            rm -f /tmp/deno.zip
+          fi
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+          echo "yt-dlp: $(yt-dlp --version)"
+          echo "deno  : $(deno --version | head -n 1)"
+          echo "ffmpeg: $(ffmpeg -version | head -n 1)"
+
+      - name: Prepare cookies.txt from GitHub Secret
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then
+            printf '%s\n' "$YT_COOKIES" > /tmp/cookies.txt
+            chmod 600 /tmp/cookies.txt
+            echo "✅ Loaded cookies.txt ($(wc -c < /tmp/cookies.txt) bytes)"
+          else
+            echo "⚠️ No YT_COOKIES secret set — running without cookies"
+          fi
+
+      - name: Run Turbo Archive.org Mirror Worker
+        env:
+          GOCDA_FEED_URL: ${{ secrets.GOCDA_FEED_URL || 'https://gocda.net/wp-json/pk-hh3d/v1/feed' }}
+          GOCDA_SYNC_URL: ${{ secrets.GOCDA_SYNC_URL || 'https://gocda.net/wp-json/pk-hh3d/v1/archive-sync' }}
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          ARCHIVE_KEYS: ${{ secrets.ARCHIVE_KEYS }}
+          COOKIE_FILE: "/tmp/cookies.txt"
+          QUALITY: ${{ github.event.inputs.quality || '720p' }}
+          SOURCE_MODE: ${{ github.event.inputs.source_mode || 'all' }}
+          MAX_EPISODES: ${{ github.event.inputs.max_episodes || '50' }}
+          ORDER_MODE: ${{ github.event.inputs.order_mode || 'reverse_newest' }}
+          WORKER_ID: ${{ matrix.shard }}
+          TOTAL_WORKERS: "2"
+          UPLOAD_WORKERS: "2"
+          CONCURRENT_FRAGMENTS: "8"
+          MAX_FILESIZE: "8G"
+          MAX_RUNTIME_MIN: "300"
+        run: python worker.py
