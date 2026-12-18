@@ -30,14 +30,14 @@ on:
         default: "50"
         type: string
       order_mode:
-        description: "Thứ tự xử lý (reverse_newest để không đụng VPS phụ)"
+        description: "Thứ tự xử lý (newest_first ưu tiên phim mới còn sống, bỏ 25 tập đầu cho VPS phụ)"
         required: true
-        default: "reverse_newest"
+        default: "newest_first"
         type: choice
         options:
-          - "reverse_newest"
-          - "shortest_first"
           - "newest_first"
+          - "shortest_first"
+          - "reverse_newest"
 
 concurrency:
   group: pk-archive-mirror-auto
@@ -101,7 +101,7 @@ jobs:
           QUALITY: ${{ github.event.inputs.quality || '720p' }}
           SOURCE_MODE: ${{ github.event.inputs.source_mode || 'all' }}
           MAX_EPISODES: ${{ github.event.inputs.max_episodes || '50' }}
-          ORDER_MODE: ${{ github.event.inputs.order_mode || 'reverse_newest' }}
+          ORDER_MODE: ${{ github.event.inputs.order_mode || 'newest_first' }}
           WORKER_ID: ${{ matrix.shard }}
           TOTAL_WORKERS: "2"
           UPLOAD_WORKERS: "2"
