@@ -97,6 +97,10 @@ jobs:
           GOCDA_SYNC_URL: ${{ secrets.GOCDA_SYNC_URL || 'https://gocda.net/wp-json/pk-hh3d/v1/archive-sync' }}
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
           ARCHIVE_KEYS: ${{ secrets.ARCHIVE_KEYS }}
+          FILEMOON_API_KEY: ${{ secrets.FILEMOON_API_KEY }}
+          FILEMOON_EMBED_HOST: ${{ secrets.FILEMOON_EMBED_HOST || 'https://filemoon.sx/e/' }}
+          STREAMWISH_API_KEY: ${{ secrets.STREAMWISH_API_KEY }}
+          STREAMWISH_EMBED_HOST: ${{ secrets.STREAMWISH_EMBED_HOST || 'https://streamwish.to/e/' }}
           COOKIE_FILE: "/tmp/cookies.txt"
           QUALITY: ${{ github.event.inputs.quality || '720p' }}
           SOURCE_MODE: ${{ github.event.inputs.source_mode || 'all' }}
