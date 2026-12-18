@@ -219,7 +219,8 @@ def main():
         sys.exit(1)
 
     os.makedirs(TMP_DIR, exist_ok=True)
-    log(f"Starting GitHub Actions Turbo Mirror | keys={len(archive_keys)} | quality={QUALITY} | source={SOURCE_MODE} | shard={WORKER_ID+1}/{TOTAL_WORKERS} | free={free_gb('/'):.1f}GB")
+    has_cookies = bool(COOKIE_FILE and os.path.isfile(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 50)
+    log(f"Starting GitHub Actions Turbo Mirror | keys={len(archive_keys)} | cookies={has_cookies} | quality={QUALITY} | source={SOURCE_MODE} | order={ORDER_MODE} | shard={WORKER_ID+1}/{TOTAL_WORKERS} | free={free_gb('/'):.1f}GB")
 
     movies = fetch_all_movies()
     candidates = []
@@ -239,10 +240,13 @@ def main():
 
     if ORDER_MODE == "shortest_first":
         candidates.sort(key=lambda x: (x[0], -x[1]))
-    elif ORDER_MODE == "newest_first":
-        candidates.sort(key=lambda x: -x[1])
-    else:
+    elif ORDER_MODE == "reverse_newest":
         candidates.sort(key=lambda x: x[1])
+    else:
+        # newest_first: ưu tiên phim mới (99% còn sống), bỏ qua 25 tập đầu để VPS phụ xử lý tránh trùng
+        candidates.sort(key=lambda x: -x[1])
+        if len(candidates) > 50:
+            candidates = candidates[25:]
 
     if TOTAL_WORKERS > 1:
         candidates = [c for idx, c in enumerate(candidates) if idx % TOTAL_WORKERS == WORKER_ID]
@@ -325,10 +329,16 @@ def main():
                 dispatched += 1
                 consecutive_fails = 0
             except Exception as ex:
-                consecutive_fails += 1
+                err_low = str(ex).lower()
+                is_dead_video = any(k in err_low for k in (
+                    "content isn't available", "video unavailable", "private video",
+                    "has been removed", "account associated with this video", "members-only"
+                ))
+                if not is_dead_video:
+                    consecutive_fails += 1
                 with PRINT_LOCK:
                     STATS["fail"] += 1
-                log(f"SKIP {slug} ep#{ei+1}: {ex}")
+                log(f"SKIP {'[DEAD] ' if is_dead_video else ''}{slug} ep#{ei+1}: {ex}")
                 for p in glob.glob(os.path.join(TMP_DIR, f"*{ep_key}*")):
                     try:
                         os.remove(p)
