@@ -334,11 +334,13 @@ def main():
                     "content isn't available", "video unavailable", "private video",
                     "has been removed", "account associated with this video", "members-only"
                 ))
-                if not is_dead_video:
+                is_geo_vn = ("available in your country" in err_low) or ("available in viet nam" in err_low)
+                if not is_dead_video and not is_geo_vn:
                     consecutive_fails += 1
                 with PRINT_LOCK:
                     STATS["fail"] += 1
-                log(f"SKIP {'[DEAD] ' if is_dead_video else ''}{slug} ep#{ei+1}: {ex}")
+                tag = "[GEO-VN] " if is_geo_vn else ("[DEAD] " if is_dead_video else "")
+                log(f"SKIP {tag}{slug} ep#{ei+1}: {ex}")
                 for p in glob.glob(os.path.join(TMP_DIR, f"*{ep_key}*")):
                     try:
                         os.remove(p)
