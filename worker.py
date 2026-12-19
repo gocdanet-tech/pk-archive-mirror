@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import requests
 
 GOCDA_FEED_URL = os.environ.get("GOCDA_FEED_URL", "https://gocda.net/wp-json/pk-hh3d/v1/feed").strip()
@@ -197,10 +198,17 @@ def remux_faststart(in_mp4: str, out_mp4: str) -> str:
     return in_mp4
 
 
+def clean_ascii_title(title: str, fallback: str = "") -> str:
+    s = str(title or "").replace("đ", "d").replace("Đ", "D")
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or fallback
+
+
 def upload_to_archive(mp4_path: str, bucket: str, filename: str, title: str, access_key: str, secret_key: str) -> str:
     url = f"https://s3.us.archive.org/{bucket}/{filename}"
     fsize = os.path.getsize(mp4_path)
-    safe_title = re.sub(r"[^\x20-\x7E]", "", title).strip() or bucket
+    safe_title = clean_ascii_title(title, bucket)
     headers = {
         "Authorization": f"LOW {access_key}:{secret_key}",
         "Content-Type": "video/mp4",
@@ -237,7 +245,7 @@ def direct_upload_filemoon(mp4_path: str, title: str = ""):
 
         t0 = time.time()
         mb = os.path.getsize(mp4_path) / (1024 * 1024)
-        safe_title = re.sub(r"[^\x20-\x7E]", "", title).strip()[:100]
+        safe_title = clean_ascii_title(title)[:100]
         # Use curl -F for zero-RAM streaming multipart upload (handles multi-GB files cleanly!)
         cmd = [
             "curl", "-sS", "-m", "2400",
