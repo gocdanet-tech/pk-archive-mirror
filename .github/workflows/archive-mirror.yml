@@ -54,6 +54,13 @@ jobs:
         # Chạy song song 2 máy chủ GitHub cùng lúc (mỗi máy 4 vCPU, 16GB RAM, mạng 2-5 Gbps)
         shard: [0, 1]
 
+    # Tự động sinh PO Token cho YouTube (tải KHÔNG CẦN COOKIE!)
+    services:
+      bgutil-provider:
+        image: brainicism/bgutil-ytdlp-pot-provider:latest
+        ports:
+          - 4416:4416
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -63,9 +70,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install yt-dlp, Deno (JS runtime), and ffmpeg
+      - name: Install yt-dlp, bgutil PO Token plugin, Deno, and ffmpeg
         run: |
-          pip install -q -U yt-dlp requests
+          pip install -q -U yt-dlp requests bgutil-ytdlp-pot-provider
           if ! command -v deno >/dev/null 2>&1; then
             curl -fsSL https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip -o /tmp/deno.zip
             sudo unzip -qo /tmp/deno.zip -d /usr/local/bin
@@ -75,45 +82,21 @@ jobs:
           if ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
           fi
-          echo "yt-dlp: $(yt-dlp --version)"
-          echo "deno  : $(deno --version | head -n 1)"
-          echo "ffmpeg: $(ffmpeg -version | head -n 1)"
+          echo "yt-dlp : $(yt-dlp --version)"
+          echo "deno   : $(deno --version | head -n 1)"
+          echo "ffmpeg : $(ffmpeg -version | head -n 1)"
+          echo "bgutil : $(curl -sS --max-time 5 http://127.0.0.1:4416/ping || echo 'starting...')"
 
-      - name: Prepare cookies.txt from GitHub Secret
+      - name: Prepare optional cookies.txt (fallback only — PO Token works without cookies!)
         env:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: |
           if [ -n "$YT_COOKIES" ]; then
             printf '%s\n' "$YT_COOKIES" > /tmp/cookies.txt
             chmod 600 /tmp/cookies.txt
-            echo "✅ Loaded cookies.txt ($(wc -c < /tmp/cookies.txt) bytes)"
+            echo "✅ Loaded optional cookies.txt ($(wc -c < /tmp/cookies.txt) bytes)"
           else
-            echo "⚠️ No YT_COOKIES secret set — running without cookies"
-          fi
-
-      - name: Start VN SOCKS5 Tunnel (only used for GEO-VN YouTube videos)
-        env:
-          VN_SSH_KEY: ${{ secrets.VN_SSH_KEY }}
-          VN_SSH_HOST: ${{ secrets.VN_SSH_HOST || '116.118.47.57' }}
-          VN_SSH_PORT: ${{ secrets.VN_SSH_PORT || '2313' }}
-        run: |
-          if [ -n "$VN_SSH_KEY" ]; then
-            printf '%s\n' "$VN_SSH_KEY" > /tmp/vn_ssh_key
-            chmod 600 /tmp/vn_ssh_key
-            ssh -f -N -D 127.0.0.1:1080 -p "$VN_SSH_PORT" -i /tmp/vn_ssh_key \
-              -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-              -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
-              "root@${VN_SSH_HOST}"
-            sleep 1
-            VN_IP=$(curl -sS --max-time 8 --socks5-hostname 127.0.0.1:1080 https://api.ipify.org || true)
-            if [ -n "$VN_IP" ]; then
-              echo "VN_PROXY=socks5h://127.0.0.1:1080" >> "$GITHUB_ENV"
-              echo "✅ VN SOCKS5 Tunnel active (exit IP: $VN_IP)"
-            else
-              echo "⚠️ VN SOCKS5 Tunnel started but IP check failed — continuing without VN_PROXY"
-            fi
-          else
-            echo "ℹ️ No VN_SSH_KEY secret — GEO-VN videos will be skipped for VPS phụ"
+            echo "✅ Running in 100% COOKIELESS mode via bgutil PO Token Provider (127.0.0.1:4416)"
           fi
 
       - name: Run Turbo Archive.org Mirror Worker
@@ -127,6 +110,7 @@ jobs:
           STREAMWISH_API_KEY: ${{ secrets.STREAMWISH_API_KEY }}
           STREAMWISH_EMBED_HOST: ${{ secrets.STREAMWISH_EMBED_HOST || 'https://streamwish.to/e/' }}
           COOKIE_FILE: "/tmp/cookies.txt"
+          POT_PROVIDER_URL: "http://127.0.0.1:4416"
           QUALITY: ${{ github.event.inputs.quality || '720p' }}
           SOURCE_MODE: ${{ github.event.inputs.source_mode || 'all' }}
           MAX_EPISODES: ${{ github.event.inputs.max_episodes || '50' }}
