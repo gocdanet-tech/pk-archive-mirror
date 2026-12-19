@@ -27,6 +27,7 @@ FILEMOON_EMBED_HOST = os.environ.get("FILEMOON_EMBED_HOST", "https://filemoon.sx
 STREAMWISH_API_KEY = os.environ.get("STREAMWISH_API_KEY", "").strip()
 STREAMWISH_EMBED_HOST = os.environ.get("STREAMWISH_EMBED_HOST", "https://streamwish.to/e/").strip().rstrip("/") + "/"
 COOKIE_FILE = os.environ.get("COOKIE_FILE", "/tmp/cookies.txt").strip()
+VN_PROXY = os.environ.get("VN_PROXY", "").strip()
 
 QUALITY = os.environ.get("QUALITY", "720p").strip().lower()
 SOURCE_MODE = os.environ.get("SOURCE_MODE", "all").strip().lower()
@@ -130,38 +131,62 @@ def download_video(src_type: str, url: str, out_mp4: str):
         except Exception:
             pass
 
-    cmd = [
-        "yt-dlp",
-        "--no-warnings",
-        "--no-playlist",
-        "--max-filesize", MAX_FILESIZE,
-        "--match-filter", "!is_live",
-        "-f", fmt,
-        "--merge-output-format", "mp4",
-        "--concurrent-fragments", str(CONCURRENT_FRAGMENTS),
-        "--http-chunk-size", "10M",
-        "--retries", "3",
-        "--fragment-retries", "3",
-        "-o", out_mp4,
-        url,
-    ]
-    if src_type == "youtube":
-        if has_cookies:
-            cmd[1:1] = ["--cookies", COOKIE_FILE, "--remote-components", "ejs:github"]
-        else:
-            cmd[1:1] = ["--extractor-args", "youtube:player_client=android_vr,tv_embedded"]
-    elif has_cookies:
-        cmd[1:1] = ["--cookies", COOKIE_FILE]
+    def _run_ytdlp(use_proxy: str = ""):
+        for p in glob.glob(stem + "*"):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+        cmd = [
+            "yt-dlp",
+            "--no-warnings",
+            "--no-playlist",
+            "--max-filesize", MAX_FILESIZE,
+            "--match-filter", "!is_live",
+            "-f", fmt,
+            "--merge-output-format", "mp4",
+            "--concurrent-fragments", str(CONCURRENT_FRAGMENTS),
+            "--http-chunk-size", "10M",
+            "--retries", "3",
+            "--fragment-retries", "3",
+            "-o", out_mp4,
+            url,
+        ]
+        if use_proxy:
+            cmd[1:1] = ["--proxy", use_proxy]
+        if src_type == "youtube":
+            if has_cookies:
+                cmd[1:1] = ["--cookies", COOKIE_FILE, "--remote-components", "ejs:github"]
+            else:
+                cmd[1:1] = ["--extractor-args", "youtube:player_client=android_vr,tv_embedded"]
+        elif has_cookies:
+            cmd[1:1] = ["--cookies", COOKIE_FILE]
 
-    t0 = time.time()
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2400)
-    if proc.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) >= 50000:
-        mb = os.path.getsize(out_mp4) / (1024 * 1024)
-        dt = max(1.0, time.time() - t0)
-        log(f"Downloaded {mb:.1f} MB in {dt:.0f}s ({mb/dt:.1f} MB/s) | {url}")
+        t0 = time.time()
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2400)
+        if proc.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) >= 50000:
+            mb = os.path.getsize(out_mp4) / (1024 * 1024)
+            dt = max(1.0, time.time() - t0)
+            route = "VN-PROXY" if use_proxy else "DIRECT-5Gbps"
+            log(f"Downloaded [{route}] {mb:.1f} MB in {dt:.0f}s ({mb/dt:.1f} MB/s) | {url}")
+            return True, ""
+        err = (proc.stderr.decode("utf-8", "replace") or proc.stdout.decode("utf-8", "replace"))[-260:].strip()
+        return False, err
+
+    ok, err = _run_ytdlp("")
+    if ok:
         return qlabel
-    err = (proc.stderr.decode("utf-8", "replace") or proc.stdout.decode("utf-8", "replace"))[-260:].strip()
-    raise RuntimeError(f"yt-dlp rc={proc.returncode}: {err}")
+
+    # Auto-fallback to VN SOCKS5 Proxy ONLY when video is geo-restricted to Vietnam!
+    err_low = err.lower()
+    if VN_PROXY and (("available in your country" in err_low) or ("available in viet nam" in err_low)):
+        log(f"🇻🇳 [GEO-VN] Retrying via VN-PROXY -> {url}")
+        ok2, err2 = _run_ytdlp(VN_PROXY)
+        if ok2:
+            return qlabel
+        raise RuntimeError(f"yt-dlp [VN-PROXY] failed: {err2}")
+
+    raise RuntimeError(f"yt-dlp rc=1: {err}")
 
 
 def remux_faststart(in_mp4: str, out_mp4: str) -> str:
