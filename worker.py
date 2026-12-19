@@ -28,6 +28,7 @@ FILEMOON_EMBED_HOST = os.environ.get("FILEMOON_EMBED_HOST", "https://filemoon.sx
 STREAMWISH_API_KEY = os.environ.get("STREAMWISH_API_KEY", "").strip()
 STREAMWISH_EMBED_HOST = os.environ.get("STREAMWISH_EMBED_HOST", "https://streamwish.to/e/").strip().rstrip("/") + "/"
 COOKIE_FILE = os.environ.get("COOKIE_FILE", "/tmp/cookies.txt").strip()
+POT_PROVIDER_URL = os.environ.get("POT_PROVIDER_URL", "http://127.0.0.1:4416").strip()
 VN_PROXY = os.environ.get("VN_PROXY", "").strip()
 
 QUALITY = os.environ.get("QUALITY", "720p").strip().lower()
@@ -132,7 +133,7 @@ def download_video(src_type: str, url: str, out_mp4: str):
         except Exception:
             pass
 
-    def _run_ytdlp(use_proxy: str = ""):
+    def _run_ytdlp(use_cookies: bool = False):
         for p in glob.glob(stem + "*"):
             try:
                 os.remove(p)
@@ -153,14 +154,16 @@ def download_video(src_type: str, url: str, out_mp4: str):
             "-o", out_mp4,
             url,
         ]
-        if use_proxy:
-            cmd[1:1] = ["--proxy", use_proxy]
         if src_type == "youtube":
-            if has_cookies:
-                cmd[1:1] = ["--cookies", COOKIE_FILE, "--remote-components", "ejs:github"]
+            cmd[1:1] = ["--remote-components", "ejs:github"]
+            if use_cookies and has_cookies:
+                cmd[1:1] = ["--cookies", COOKIE_FILE]
+            elif POT_PROVIDER_URL:
+                # 100% Cookieless YouTube download via bgutil PO Token Provider!
+                cmd[1:1] = ["--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_PROVIDER_URL}"]
             else:
                 cmd[1:1] = ["--extractor-args", "youtube:player_client=android_vr,tv_embedded"]
-        elif has_cookies:
+        elif use_cookies and has_cookies:
             cmd[1:1] = ["--cookies", COOKIE_FILE]
 
         t0 = time.time()
@@ -168,24 +171,29 @@ def download_video(src_type: str, url: str, out_mp4: str):
         if proc.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) >= 50000:
             mb = os.path.getsize(out_mp4) / (1024 * 1024)
             dt = max(1.0, time.time() - t0)
-            route = "VN-PROXY" if use_proxy else "DIRECT-5Gbps"
-            log(f"Downloaded [{route}] {mb:.1f} MB in {dt:.0f}s ({mb/dt:.1f} MB/s) | {url}")
+            mode = "COOKIES" if (use_cookies and has_cookies) else "POT-COOKIELESS"
+            log(f"Downloaded [{mode}] {mb:.1f} MB in {dt:.0f}s ({mb/dt:.1f} MB/s) | {url}")
             return True, ""
         err = (proc.stderr.decode("utf-8", "replace") or proc.stdout.decode("utf-8", "replace"))[-260:].strip()
         return False, err
 
-    ok, err = _run_ytdlp("")
-    if ok:
-        return qlabel
-
-    # Auto-fallback to VN SOCKS5 Proxy ONLY when video is geo-restricted to Vietnam!
-    err_low = err.lower()
-    if VN_PROXY and (("available in your country" in err_low) or ("available in viet nam" in err_low)):
-        log(f"🇻🇳 [GEO-VN] Retrying via VN-PROXY -> {url}")
-        ok2, err2 = _run_ytdlp(VN_PROXY)
-        if ok2:
+    if src_type == "youtube":
+        # Priority 1: Cookieless PO Token (never expires!)
+        ok, err = _run_ytdlp(use_cookies=False)
+        if ok:
             return qlabel
-        raise RuntimeError(f"yt-dlp [VN-PROXY] failed: {err2}")
+        # Priority 2: Optional cookies fallback (e.g. age-restricted videos)
+        err_low = err.lower()
+        if has_cookies and not any(k in err_low for k in ("available in your country", "available in viet nam", "content isn't available", "video unavailable", "private video", "has been removed")):
+            log(f"🍪 PO Token retry with optional cookies -> {url}")
+            ok_c, err_c = _run_ytdlp(use_cookies=True)
+            if ok_c:
+                return qlabel
+            err = err_c
+    else:
+        ok, err = _run_ytdlp(use_cookies=has_cookies)
+        if ok:
+            return qlabel
 
     raise RuntimeError(f"yt-dlp rc=1: {err}")
 
