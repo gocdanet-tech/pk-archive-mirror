@@ -198,32 +198,69 @@ def upload_to_archive(mp4_path: str, bucket: str, filename: str, title: str, acc
     return f"https://archive.org/download/{bucket}/{filename}"
 
 
-def remote_upload_srv3(archive_url: str, title: str = ""):
-    """Fire 1-second Remote URL Upload from Archive.org -> Filemoon (api.byse.sx) or StreamWish (Server 3)."""
-    if not archive_url.startswith("http"):
+def direct_upload_filemoon(mp4_path: str, title: str = ""):
+    """Direct 2-step binary upload to Filemoon/Byse (bypasses stalled Remote Upload queue!)."""
+    if not FILEMOON_API_KEY or not os.path.isfile(mp4_path):
         return "", ""
-    providers = []
-    if FILEMOON_API_KEY:
-        providers.append(("Filemoon", "https://api.byse.sx/remote/add", FILEMOON_API_KEY, FILEMOON_EMBED_HOST))
-    if STREAMWISH_API_KEY:
-        providers.append(("StreamWish", "https://api.streamwish.com/api/upload/url", STREAMWISH_API_KEY, STREAMWISH_EMBED_HOST))
-    for pname, endpoint, api_key, embed_host in providers:
-        try:
-            r = requests.get(endpoint, params={"key": api_key, "url": archive_url}, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
-            d = r.json()
-            res = d.get("result") if isinstance(d, dict) else None
-            filecode = ""
-            if isinstance(res, dict):
-                filecode = str(res.get("filecode") or res.get("file_code") or res.get("id") or "").strip()
-            elif isinstance(res, str) and len(res.strip()) >= 6:
-                filecode = res.strip()
-            if filecode:
-                embed_url = embed_host + filecode
-                log(f"🚀 Remote Upload [{pname}] OK -> {embed_url}")
-                return embed_url, f"Server 3 ({pname})"
-            log(f"⚠️ Remote Upload [{pname}] no filecode: {str(d)[:140]}")
-        except Exception as ex:
-            log(f"⚠️ Remote Upload [{pname}] ERR: {str(ex).replace(api_key, '***')[:180]}")
+    try:
+        r = requests.get("https://api.byse.sx/upload/server", params={"key": FILEMOON_API_KEY}, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
+        d = r.json()
+        upload_url = str(d.get("result") or "").strip() if isinstance(d, dict) else ""
+        if not upload_url.startswith("http"):
+            log(f"⚠️ Filemoon /upload/server invalid: {str(d)[:140]}")
+            return "", ""
+
+        t0 = time.time()
+        mb = os.path.getsize(mp4_path) / (1024 * 1024)
+        safe_title = re.sub(r"[^\x20-\x7E]", "", title).strip()[:100]
+        # Use curl -F for zero-RAM streaming multipart upload (handles multi-GB files cleanly!)
+        cmd = [
+            "curl", "-sS", "-m", "2400",
+            "-F", f"key={FILEMOON_API_KEY}",
+            "-F", f"file=@{mp4_path}",
+        ]
+        if safe_title:
+            cmd += ["-F", f"file_title={safe_title}"]
+        cmd.append(upload_url)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2460)
+        raw_out = proc.stdout.decode("utf-8", "replace").strip()
+        if proc.returncode != 0 or not raw_out:
+            log(f"⚠️ Filemoon direct upload curl err (rc={proc.returncode}): {proc.stderr.decode('utf-8','replace')[:160]}")
+            return "", ""
+        res_json = __import__("json").loads(raw_out)
+        files = res_json.get("files") if isinstance(res_json, dict) else None
+        filecode = ""
+        if isinstance(files, list) and files and isinstance(files[0], dict):
+            filecode = str(files[0].get("filecode") or files[0].get("file_code") or "").strip()
+        elif isinstance(res_json, dict) and isinstance(res_json.get("result"), dict):
+            filecode = str(res_json["result"].get("filecode") or "").strip()
+        if filecode:
+            dt = max(1.0, time.time() - t0)
+            embed_url = FILEMOON_EMBED_HOST + filecode
+            log(f"🚀 Direct Upload [Filemoon] {mb:.1f} MB in {dt:.0f}s ({mb/dt:.1f} MB/s) -> {embed_url}")
+            return embed_url, "Server 3 (Filemoon)"
+        log(f"⚠️ Filemoon direct upload no filecode: {raw_out[:180]}")
+    except Exception as ex:
+        log(f"⚠️ Direct Upload [Filemoon] ERR: {str(ex).replace(FILEMOON_API_KEY, '***')[:180]}")
+    return "", ""
+
+
+def remote_upload_srv3(archive_url: str, title: str = ""):
+    """Fallback Remote Upload for StreamWish (or Filemoon if direct upload unavailable)."""
+    if not archive_url.startswith("http") or not STREAMWISH_API_KEY:
+        return "", ""
+    try:
+        r = requests.get("https://api.streamwish.com/api/upload/url", params={"key": STREAMWISH_API_KEY, "url": archive_url}, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
+        d = r.json()
+        res = d.get("result") if isinstance(d, dict) else None
+        filecode = str(res.get("filecode") or res.get("file_code") or "").strip() if isinstance(res, dict) else ""
+        if filecode:
+            embed_url = STREAMWISH_EMBED_HOST + filecode
+            log(f"🚀 Remote Upload [StreamWish] OK -> {embed_url}")
+            return embed_url, "Server 3 (StreamWish)"
+        log(f"⚠️ Remote Upload [StreamWish] no filecode: {str(d)[:140]}")
+    except Exception as ex:
+        log(f"⚠️ Remote Upload [StreamWish] ERR: {str(ex).replace(STREAMWISH_API_KEY, '***')[:180]}")
     return "", ""
 
 
@@ -261,8 +298,8 @@ def main():
 
     movies = fetch_all_movies()
 
-    # Step 0: Instant Remote Upload backfill for existing Archive.org episodes missing Server 3 (Shard #0 only)
-    if (FILEMOON_API_KEY or STREAMWISH_API_KEY) and WORKER_ID == 0:
+    # Step 0: Optional Remote Upload backfill (only for StreamWish; Filemoon uses Direct Upload on new files to avoid 0% Remote Queue stall)
+    if STREAMWISH_API_KEY and WORKER_ID == 0:
         bf_count = 0
         for m in movies:
             slug = str(m.get("slug") or "")
@@ -337,7 +374,11 @@ def main():
             if not archive_url:
                 raise RuntimeError(f"All keys failed: {last_err}")
 
-            srv3_url, srv3_name = remote_upload_srv3(archive_url, mname)
+            srv3_url, srv3_name = "", ""
+            if FILEMOON_API_KEY:
+                srv3_url, srv3_name = direct_upload_filemoon(final_mp4, mname)
+            if not srv3_url and STREAMWISH_API_KEY:
+                srv3_url, srv3_name = remote_upload_srv3(archive_url, mname)
             sync_to_gocda(slug, ep, archive_url=archive_url, srv3_url=srv3_url, srv3_name=srv3_name)
             with PRINT_LOCK:
                 STATS["ok"] += 1
