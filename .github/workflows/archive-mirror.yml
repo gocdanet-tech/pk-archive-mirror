@@ -91,6 +91,31 @@ jobs:
             echo "⚠️ No YT_COOKIES secret set — running without cookies"
           fi
 
+      - name: Start VN SOCKS5 Tunnel (only used for GEO-VN YouTube videos)
+        env:
+          VN_SSH_KEY: ${{ secrets.VN_SSH_KEY }}
+          VN_SSH_HOST: ${{ secrets.VN_SSH_HOST || '116.118.47.57' }}
+          VN_SSH_PORT: ${{ secrets.VN_SSH_PORT || '2313' }}
+        run: |
+          if [ -n "$VN_SSH_KEY" ]; then
+            printf '%s\n' "$VN_SSH_KEY" > /tmp/vn_ssh_key
+            chmod 600 /tmp/vn_ssh_key
+            ssh -f -N -D 127.0.0.1:1080 -p "$VN_SSH_PORT" -i /tmp/vn_ssh_key \
+              -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
+              "root@${VN_SSH_HOST}"
+            sleep 1
+            VN_IP=$(curl -sS --max-time 8 --socks5-hostname 127.0.0.1:1080 https://api.ipify.org || true)
+            if [ -n "$VN_IP" ]; then
+              echo "VN_PROXY=socks5h://127.0.0.1:1080" >> "$GITHUB_ENV"
+              echo "✅ VN SOCKS5 Tunnel active (exit IP: $VN_IP)"
+            else
+              echo "⚠️ VN SOCKS5 Tunnel started but IP check failed — continuing without VN_PROXY"
+            fi
+          else
+            echo "ℹ️ No VN_SSH_KEY secret — GEO-VN videos will be skipped for VPS phụ"
+          fi
+
       - name: Run Turbo Archive.org Mirror Worker
         env:
           GOCDA_FEED_URL: ${{ secrets.GOCDA_FEED_URL || 'https://gocda.net/wp-json/pk-hh3d/v1/feed' }}
