@@ -159,8 +159,8 @@ def download_video(src_type: str, url: str, out_mp4: str):
             if use_cookies and has_cookies:
                 cmd[1:1] = ["--cookies", COOKIE_FILE]
             elif POT_PROVIDER_URL:
-                # 100% Cookieless YouTube download via bgutil PO Token Provider!
-                cmd[1:1] = ["--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_PROVIDER_URL}"]
+                # 100% Cookieless YouTube download via bgutil PO Token Provider + mweb/tv_embedded!
+                cmd[1:1] = ["--extractor-args", f"youtube:player_client=mweb,tv_embedded;youtubepot-bgutilhttp:base_url={POT_PROVIDER_URL}"]
             else:
                 cmd[1:1] = ["--extractor-args", "youtube:player_client=android_vr,tv_embedded"]
         elif use_cookies and has_cookies:
@@ -377,14 +377,18 @@ def main():
             candidates.append((parse_dur(ep.get("duration")), ts_val, slug, mname, ei, ep, src_type, src_url, ep_key))
 
     if ORDER_MODE == "shortest_first":
-        candidates.sort(key=lambda x: (x[0], -x[1]))
+        candidates.sort(key=lambda x: (0 if x[6] == "facebook" else 1, x[0], -x[1]))
     elif ORDER_MODE == "reverse_newest":
-        candidates.sort(key=lambda x: x[1])
+        candidates.sort(key=lambda x: (0 if x[6] == "facebook" else 1, x[1]))
     else:
-        # newest_first: ưu tiên phim mới (99% còn sống), bỏ qua 25 tập đầu để VPS phụ xử lý tránh trùng
-        candidates.sort(key=lambda x: -x[1])
-        if len(candidates) > 50:
-            candidates = candidates[25:]
+        # newest_first: ưu tiên Facebook (0% lỗi bot/geo) rồi đến phim YT mới (bỏ qua 15 tập đầu cho VPS phụ)
+        fb_cands = [c for c in candidates if c[6] == "facebook"]
+        yt_cands = [c for c in candidates if c[6] != "facebook"]
+        fb_cands.sort(key=lambda x: -x[1])
+        yt_cands.sort(key=lambda x: -x[1])
+        if len(yt_cands) > 40:
+            yt_cands = yt_cands[15:]
+        candidates = fb_cands + yt_cands
 
     if TOTAL_WORKERS > 1:
         candidates = [c for idx, c in enumerate(candidates) if idx % TOTAL_WORKERS == WORKER_ID]
