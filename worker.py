@@ -73,8 +73,12 @@ def free_gb(path="/") -> float:
 def ep_source_url(ep: dict):
     fb = str(ep.get("fb_url") or "").strip()
     if fb:
-        m = re.search(r"(\d{8,})", fb)
-        ek = ("fb_" + m.group(1)) if m else hashlib.md5(fb.encode()).hexdigest()[:10]
+        m = re.search(r"(?:/(?:videos|reel|reels)/(?:[^/?#]+/)*|[?&]v=)(\d{8,})", fb)
+        if m:
+            ek = "fb_" + m.group(1)
+        else:
+            nums = re.findall(r"(\d{8,})", fb.split("?", 1)[0]) or re.findall(r"(\d{8,})", fb)
+            ek = ("fb_" + nums[-1]) if nums else hashlib.md5(fb.encode()).hexdigest()[:10]
         return "facebook", fb, ek
     vid = str(ep.get("video_id") or "").strip()
     if vid:
@@ -396,7 +400,7 @@ def main():
     log(f"Queue ready: {len(candidates)} pending episodes for shard {WORKER_ID+1}/{TOTAL_WORKERS} (limit={MAX_EPISODES})")
 
     def upload_worker(task):
-        slug, mname, ei, ep, src_type, ep_key, final_mp4 = task
+        slug, mname, ei, ep, src_type, ep_key, uid, final_mp4 = task
         try:
             filename = f"ep{ei+1}_{ep_key}.mp4"
             with RR_LOCK:
@@ -433,7 +437,7 @@ def main():
                 STATS["fail"] += 1
             log(f"UPLOAD FAIL {slug} ep#{ei+1}: {ex}")
         finally:
-            for p in glob.glob(os.path.join(TMP_DIR, f"*{ep_key}*")):
+            for p in glob.glob(os.path.join(TMP_DIR, f"*{uid}*")):
                 try:
                     os.remove(p)
                 except Exception:
@@ -461,8 +465,9 @@ def main():
                 _, pending_set = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
                 pending = list(pending_set)
 
-            raw_mp4 = os.path.join(TMP_DIR, f"raw_{ep_key}.mp4")
-            fast_mp4 = os.path.join(TMP_DIR, f"fast_{ep_key}.mp4")
+            uid = hashlib.md5(f"{slug}|{ei}|{src_url}".encode()).hexdigest()[:10] + "_" + ep_key
+            raw_mp4 = os.path.join(TMP_DIR, f"raw_{uid}.mp4")
+            fast_mp4 = os.path.join(TMP_DIR, f"fast_{uid}.mp4")
             try:
                 log(f"Processing [{dispatched+1}/{MAX_EPISODES}] {src_type.upper()} | {slug} ep#{ei+1}")
                 download_video(src_type, src_url, raw_mp4)
@@ -472,7 +477,7 @@ def main():
                         os.remove(raw_mp4)
                     except Exception:
                         pass
-                pending.append(pool.submit(upload_worker, (slug, mname, ei, ep, src_type, ep_key, final_mp4)))
+                pending.append(pool.submit(upload_worker, (slug, mname, ei, ep, src_type, ep_key, uid, final_mp4)))
                 dispatched += 1
                 consecutive_fails = 0
             except Exception as ex:
@@ -488,7 +493,7 @@ def main():
                     STATS["fail"] += 1
                 tag = "[GEO-VN] " if is_geo_vn else ("[DEAD] " if is_dead_video else "")
                 log(f"SKIP {tag}{slug} ep#{ei+1}: {ex}")
-                for p in glob.glob(os.path.join(TMP_DIR, f"*{ep_key}*")):
+                for p in glob.glob(os.path.join(TMP_DIR, f"*{uid}*")):
                     try:
                         os.remove(p)
                     except Exception:
