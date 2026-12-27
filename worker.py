@@ -27,6 +27,10 @@ FILEMOON_API_KEY = os.environ.get("FILEMOON_API_KEY", "").strip()
 FILEMOON_EMBED_HOST = os.environ.get("FILEMOON_EMBED_HOST", "https://filemoon.sx/e/").strip().rstrip("/") + "/"
 STREAMWISH_API_KEY = os.environ.get("STREAMWISH_API_KEY", "").strip()
 STREAMWISH_EMBED_HOST = os.environ.get("STREAMWISH_EMBED_HOST", "https://streamwish.to/e/").strip().rstrip("/") + "/"
+EARNVIDS_API_KEY = os.environ.get("EARNVIDS_API_KEY", "").strip()
+EARNVIDS_EMBED_HOST = os.environ.get("EARNVIDS_EMBED_HOST", "https://smoothpre.com/embed/").strip().rstrip("/") + "/"
+VOE_API_KEY = os.environ.get("VOE_API_KEY", "").strip()
+VOE_EMBED_HOST = os.environ.get("VOE_EMBED_HOST", "https://voe.sx/e/").strip().rstrip("/") + "/"
 COOKIE_FILE = os.environ.get("COOKIE_FILE", "/tmp/cookies.txt").strip()
 POT_PROVIDER_URL = os.environ.get("POT_PROVIDER_URL", "http://127.0.0.1:4416").strip()
 VN_PROXY = os.environ.get("VN_PROXY", "").strip()
@@ -309,7 +313,78 @@ def remote_upload_srv3(archive_url: str, title: str = ""):
     return "", ""
 
 
-def sync_to_gocda(slug: str, ep: dict, archive_url: str = "", srv3_url: str = "", srv3_name: str = "") -> bool:
+def direct_upload_earnvids(mp4_path: str, title: str = ""):
+    """Direct 2-step binary upload to EarnVids/Vidhide (Server 4)."""
+    if not EARNVIDS_API_KEY or not os.path.isfile(mp4_path):
+        return "", ""
+    try:
+        r = requests.get("https://earnvidsapi.com/api/upload/server", params={"key": EARNVIDS_API_KEY}, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
+        d = r.json()
+        upload_url = str(d.get("result") or "").strip() if isinstance(d, dict) else ""
+        if not upload_url.startswith("http"):
+            log(f"⚠️ EarnVids /upload/server invalid: {str(d)[:140]}")
+            return "", ""
+        t0 = time.time()
+        mb = os.path.getsize(mp4_path) / (1024 * 1024)
+        safe_title = clean_ascii_title(title)[:100]
+        cmd = ["curl", "-sS", "-m", "2400", "-F", f"key={EARNVIDS_API_KEY}", "-F", f"file=@{mp4_path}"]
+        if safe_title:
+            cmd += ["-F", f"file_title={safe_title}"]
+        cmd.append(upload_url)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2460)
+        raw_out = proc.stdout.decode("utf-8", "replace").strip()
+        if proc.returncode != 0 or not raw_out:
+            return "", ""
+        res_json = __import__("json").loads(raw_out)
+        files = res_json.get("files") if isinstance(res_json, dict) else None
+        filecode = ""
+        if isinstance(files, list) and files and isinstance(files[0], dict):
+            filecode = str(files[0].get("filecode") or files[0].get("file_code") or "").strip()
+        if filecode:
+            dt = max(1.0, time.time() - t0)
+            embed_url = EARNVIDS_EMBED_HOST + filecode
+            log(f"🔥 Direct Upload [EarnVids S4] {mb:.1f} MB in {dt:.0f}s ({mb/dt:.1f} MB/s) -> {embed_url}")
+            return embed_url, "Server 4 (EarnVids)"
+    except Exception as ex:
+        log(f"⚠️ Direct Upload [EarnVids] ERR: {str(ex).replace(EARNVIDS_API_KEY, '***')[:180]}")
+    return "", ""
+
+
+def direct_upload_voe(mp4_path: str, title: str = ""):
+    """Direct 2-step binary upload to VOE.sx (Server 5)."""
+    if not VOE_API_KEY or not os.path.isfile(mp4_path):
+        return "", ""
+    try:
+        r = requests.get("https://voe.sx/api/upload/server", params={"key": VOE_API_KEY}, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
+        d = r.json()
+        upload_url = str(d.get("result") or "").strip() if isinstance(d, dict) else ""
+        if not upload_url.startswith("http"):
+            log(f"⚠️ VOE /upload/server invalid: {str(d)[:140]}")
+            return "", ""
+        t0 = time.time()
+        mb = os.path.getsize(mp4_path) / (1024 * 1024)
+        cmd = ["curl", "-sS", "-m", "2400", "-F", f"key={VOE_API_KEY}", "-F", f"file=@{mp4_path}", upload_url]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2460)
+        raw_out = proc.stdout.decode("utf-8", "replace").strip()
+        if proc.returncode != 0 or not raw_out:
+            return "", ""
+        res_json = __import__("json").loads(raw_out)
+        filecode = ""
+        if isinstance(res_json, dict) and isinstance(res_json.get("file"), dict):
+            filecode = str(res_json["file"].get("file_code") or res_json["file"].get("filecode") or "").strip()
+        elif isinstance(res_json, dict) and isinstance(res_json.get("files"), list) and res_json["files"]:
+            filecode = str(res_json["files"][0].get("file_code") or res_json["files"][0].get("filecode") or "").strip()
+        if filecode:
+            dt = max(1.0, time.time() - t0)
+            embed_url = VOE_EMBED_HOST + filecode
+            log(f"💎 Direct Upload [VOE S5] {mb:.1f} MB in {dt:.0f}s ({mb/dt:.1f} MB/s) -> {embed_url}")
+            return embed_url, "Server 5 (VOE)"
+    except Exception as ex:
+        log(f"⚠️ Direct Upload [VOE] ERR: {str(ex).replace(VOE_API_KEY, '***')[:180]}")
+    return "", ""
+
+
+def sync_to_gocda(slug: str, ep: dict, archive_url: str = "", srv3_url: str = "", srv3_name: str = "", srv4_url: str = "", srv4_name: str = "", srv5_url: str = "", srv5_name: str = "") -> bool:
     payload = {
         "token": SYNC_TOKEN,
         "movie_slug": slug,
@@ -323,6 +398,12 @@ def sync_to_gocda(slug: str, ep: dict, archive_url: str = "", srv3_url: str = ""
     if srv3_url:
         payload["srv3_url"] = srv3_url
         payload["srv3_name"] = srv3_name or "Server 3 (Siêu Nhanh)"
+    if srv4_url:
+        payload["srv4_url"] = srv4_url
+        payload["srv4_name"] = srv4_name or "Server 4 (EarnVids)"
+    if srv5_url:
+        payload["srv5_url"] = srv5_url
+        payload["srv5_name"] = srv5_name or "Server 5 (VOE)"
     r = requests.post(GOCDA_SYNC_URL, json=payload, timeout=30)
     log(f"Sync GocDa.net -> HTTP {r.status_code} {r.text[:140]}")
     return r.status_code == 200
@@ -428,10 +509,16 @@ def main():
                 srv3_url, srv3_name = direct_upload_filemoon(final_mp4, mname)
             if not srv3_url and STREAMWISH_API_KEY:
                 srv3_url, srv3_name = remote_upload_srv3(archive_url, mname)
-            sync_to_gocda(slug, ep, archive_url=archive_url, srv3_url=srv3_url, srv3_name=srv3_name)
+            srv4_url, srv4_name = "", ""
+            if EARNVIDS_API_KEY:
+                srv4_url, srv4_name = direct_upload_earnvids(final_mp4, mname)
+            srv5_url, srv5_name = "", ""
+            if VOE_API_KEY:
+                srv5_url, srv5_name = direct_upload_voe(final_mp4, mname)
+            sync_to_gocda(slug, ep, archive_url=archive_url, srv3_url=srv3_url, srv3_name=srv3_name, srv4_url=srv4_url, srv4_name=srv4_name, srv5_url=srv5_url, srv5_name=srv5_name)
             with PRINT_LOCK:
                 STATS["ok"] += 1
-            log(f"SUCCESS [{STATS['ok']}/{MAX_EPISODES}] {slug} ep#{ei+1} -> {archive_url}")
+            log(f"SUCCESS [{STATS['ok']}/{MAX_EPISODES}] {slug} ep#{ei+1} | S2=OK | S3={'OK' if srv3_url else 'OFF'} | S4={'OK' if srv4_url else 'OFF'} | S5={'OK' if srv5_url else 'OFF'} -> {archive_url}")
         except Exception as ex:
             with PRINT_LOCK:
                 STATS["fail"] += 1
