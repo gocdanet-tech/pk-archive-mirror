@@ -109,6 +109,10 @@ jobs:
           FILEMOON_EMBED_HOST: ${{ secrets.FILEMOON_EMBED_HOST || 'https://filemoon.sx/e/' }}
           STREAMWISH_API_KEY: ${{ secrets.STREAMWISH_API_KEY }}
           STREAMWISH_EMBED_HOST: ${{ secrets.STREAMWISH_EMBED_HOST || 'https://streamwish.to/e/' }}
+          EARNVIDS_API_KEY: ${{ secrets.EARNVIDS_API_KEY }}
+          EARNVIDS_EMBED_HOST: ${{ secrets.EARNVIDS_EMBED_HOST || 'https://smoothpre.com/embed/' }}
+          VOE_API_KEY: ${{ secrets.VOE_API_KEY }}
+          VOE_EMBED_HOST: ${{ secrets.VOE_EMBED_HOST || 'https://voe.sx/e/' }}
           COOKIE_FILE: "/tmp/cookies.txt"
           POT_PROVIDER_URL: "http://127.0.0.1:4416"
           QUALITY: ${{ github.event.inputs.quality || '720p' }}
