@@ -159,7 +159,7 @@ def download_video(src_type: str, url: str, out_mp4: str):
             "--http-chunk-size", "10M",
             "--retries", "3",
             "--fragment-retries", "3",
-            "-o", out_mp4,
+            "-o", f"{stem}.%(ext)s",
             url,
         ]
         if src_type == "youtube":
@@ -176,14 +176,45 @@ def download_video(src_type: str, url: str, out_mp4: str):
 
         t0 = time.time()
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2400)
-        if proc.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) >= 50000:
+        # Locate actual output video file even if yt-dlp chose .mkv/.webm/.mp4.mkv
+        found_path = ""
+        if os.path.isfile(out_mp4) and os.path.getsize(out_mp4) >= 50000:
+            found_path = out_mp4
+        else:
+            vid_exts = (".mp4", ".mkv", ".webm", ".mov", ".ts", ".flv", ".m4v")
+            cands = [
+                p for p in glob.glob(stem + "*")
+                if os.path.isfile(p) and os.path.getsize(p) >= 50000 and p.lower().endswith(vid_exts)
+            ]
+            if cands:
+                cands.sort(key=lambda x: os.path.getsize(x), reverse=True)
+                found_path = cands[0]
+                if found_path != out_mp4:
+                    if found_path.lower().endswith(".mp4"):
+                        os.replace(found_path, out_mp4)
+                        found_path = out_mp4
+                    else:
+                        conv = subprocess.run(
+                            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", found_path, "-c", "copy", out_mp4],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600
+                        )
+                        if conv.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) >= 50000:
+                            try: os.remove(found_path)
+                            except Exception: pass
+                            found_path = out_mp4
+                        else:
+                            os.replace(found_path, out_mp4)
+                            found_path = out_mp4
+
+        if proc.returncode == 0 and found_path and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) >= 50000:
             mb = os.path.getsize(out_mp4) / (1024 * 1024)
             dt = max(1.0, time.time() - t0)
             mode = "COOKIES" if (use_cookies and has_cookies) else "POT-COOKIELESS"
             log(f"Downloaded [{mode}] {mb:.1f} MB in {dt:.0f}s ({mb/dt:.1f} MB/s) | {url}")
             return True, ""
-        err = (proc.stderr.decode("utf-8", "replace") or proc.stdout.decode("utf-8", "replace"))[-260:].strip()
-        return False, err
+        leftover = [f"{os.path.basename(p)}({os.path.getsize(p)//1048576}MB)" for p in glob.glob(stem + "*") if os.path.isfile(p)]
+        raw_err = (proc.stderr.decode("utf-8", "replace") or proc.stdout.decode("utf-8", "replace"))[-260:].strip()
+        return False, f"rc={proc.returncode} files={leftover} | {raw_err}"
 
     if src_type == "youtube":
         # Priority 1: Cookieless PO Token (never expires!)
@@ -202,8 +233,16 @@ def download_video(src_type: str, url: str, out_mp4: str):
         ok, err = _run_ytdlp(use_cookies=has_cookies)
         if ok:
             return qlabel
+        # If quality=best exceeded max-filesize (e.g. only audio .m4a downloaded), retry at 720p automatically!
+        if QUALITY != "720p" and "rc=0" in err:
+            fmt, qlabel = choose_format("720p")
+            log(f"📉 {QUALITY} exceeded filesize or missed video track -> retrying at 720p: {url}")
+            ok2, err2 = _run_ytdlp(use_cookies=has_cookies)
+            if ok2:
+                return qlabel
+            err = err2
 
-    raise RuntimeError(f"yt-dlp rc=1: {err}")
+    raise RuntimeError(f"yt-dlp failed ({err})")
 
 
 def remux_faststart(in_mp4: str, out_mp4: str) -> str:
